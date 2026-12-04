@@ -5,8 +5,9 @@ Run: py -3.12 trackEye.py           (Windows, Python 3.12, numpy + pygame)
      py -3.12 trackEye.py --mouse   (mouse only, the webcam stays off)
 
 With opencv-python + mediapipe installed and hand_landmarker.task next to this file, the webcam
-starts in the background: the eye looks at your finger while a hand is in view, at the mouse
-otherwise, and a thumb-index pinch makes it blink. Without them it simply follows the mouse.
+starts in the background and shows in the info column: the eye looks at your finger while a hand
+is in view, at the mouse otherwise. A thumb-index pinch (or a left click) blinks; keep it held and
+the eye stays shut. Without those packages it simply follows the mouse. Esc or the close button quits.
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ import random
 import sys
 import threading
 import time
-from collections import deque
 from ctypes import wintypes
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -105,6 +105,7 @@ GAZE_GAIN, GAZE_MAX, GAZE_RATE = 0.00115, 0.5, 12.0
 PUPIL_MIN, PUPIL_MAX, PUPIL_RATE = 0.20, 1.12, 7.0
 BLINK_FREQ, BLINK_CENTER, BLINK_WIDTH = 0.40, 0.86, 0.032
 CLICK_BLINK = 0.26                        # manual blink duration (s)
+HOLD_RATE = 16.0                          # how fast the lids shut / reopen while a pinch or click is held
 THREAT_RISE, THREAT_FALL = 0.75, 0.40     # per second
 BURST_PERIOD = 1.25                       # half the blink period
 
@@ -246,6 +247,8 @@ class TrackEye:
         self.overdrive = False
         self.blink_t0 = -10.0
         self.clicking = False
+        self.held = False                         # pinch or left button held: the eye stays shut
+        self.hold_level = 0.0
         self.target_yaw = self.target_pitch = 0.0
         self.pupil_screen = (0.0, 0.0)            # projected pupil centre, screen coordinates
         self.cursor_pupil_px = 0.0
@@ -392,12 +395,13 @@ class TrackEye:
     def start_blink(self, t: float) -> None:
         self.blink_t0 = t
 
-    def manual_blink(self, t: float) -> float:
+    def manual_blink(self, t: float, dt: float) -> float:
+        """Closure from a click or pinch: a quick blink, and the lids stay shut while it is held."""
+        self.hold_level += (float(self.held) - self.hold_level) * -math.expm1(-HOLD_RATE * dt)
         tau = t - self.blink_t0
         self.clicking = 0.0 <= tau < CLICK_BLINK
-        if not self.clicking:
-            return 0.0
-        return float(min(1.0, 1.7 * math.sin(math.pi * tau / CLICK_BLINK)))
+        pulse = float(min(1.0, 1.7 * math.sin(math.pi * tau / CLICK_BLINK))) if self.clicking else 0.0
+        return max(pulse, self.hold_level)
 
     def update(self, t: float, dt: float, cursor, client):
         """cursor = screen (x, y); client = (x0, y0, sx, sy) client-area origin and scale."""
@@ -429,7 +433,7 @@ class TrackEye:
 
         phase = (t * BLINK_FREQ) % 1.0
         base_open = LID_MAX * (1.0 - math.exp(-(((phase - BLINK_CENTER) / BLINK_WIDTH) ** 2)))
-        manual = self.manual_blink(t)
+        manual = self.manual_blink(t, dt)
         lid_open = float(np.clip(base_open * (1.0 - manual), 0.02, LID_MAX))
         return self.yaw, self.pitch, self.pupil_scale, lid_open, self.threat
 
@@ -635,8 +639,9 @@ class FingerState(NamedTuple):
     pinches: int                    # pinches since the start (each new one blinks)
     pinching: bool
     fps: float                      # camera + detection rate
-    preview: Optional[np.ndarray]   # small grey camera image with the hand drawn on it
+    preview: Optional[np.ndarray]   # grey camera image with the hand drawn on it
     messages: List[str]             # status changes for the terminal
+    detail: Tuple[str, ...]         # why the camera is off, shown in the camera box
 
 
 class FingerHook:
@@ -647,29 +652,36 @@ class FingerHook:
         self.preview_size = preview_size
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._status, self._messages = "starting", []
+        self._status, self._messages, self._detail = "starting", [], ()
         self._point, self._pinches, self._pinching, self._fps, self._preview = None, 0, False, 0.0, None
         self._thread = threading.Thread(target=self._run, name="finger-hook", daemon=True)
         self._thread.start()
 
-    def _say(self, status: str, message: str) -> None:
+    def _say(self, status: str, message: str, detail: Tuple[str, ...] = ()) -> None:
         with self._lock:
-            self._status = status
+            self._status, self._detail = status, detail
             self._messages.append(message)
 
     def _run(self) -> None:
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
         try:
             import tracking                       # OpenCV + MediaPipe are only loaded here
             tracker = tracking.FingerTracker()
-        except Exception as exc:                  # package missing, no model, no camera...
-            self._say("off", f"OFF ({exc})  |  following the mouse")
+        except ImportError as exc:                # this Python has no OpenCV / MediaPipe
+            self._say("off", f"OFF ({exc} in Python {version})  |  following the mouse  |  "
+                             "run it with:  py -3.12 trackEye.py",
+                      ("OpenCV / MediaPipe are missing", f"in Python {version}.",
+                       "Run it with:  py -3.12 trackEye.py"))
             return
-        self._say("on", "ON  |  the eye follows your index finger  |  pinch = blink")
+        except Exception as exc:                  # no model file, no camera...
+            self._say("off", f"OFF ({exc})  |  following the mouse", (str(exc),))
+            return
+        self._say("on", "ON  |  the eye follows your index finger  |  pinch = blink, hold = eye shut")
         try:
             while not self._stop.is_set():
                 frame = tracker.step(draw=False)
                 if frame is None:
-                    self._say("off", "camera stopped  |  following the mouse")
+                    self._say("off", "camera stopped  |  following the mouse", ("The camera stopped.",))
                     break
                 preview = self._preview_image(tracking, tracker, frame) if self.preview_size else None
                 with self._lock:
@@ -677,7 +689,7 @@ class FingerHook:
                     self._pinches, self._pinching = tracker.pinches, tracker.pinching
                     self._fps, self._preview = tracker.fps, preview
         except Exception as exc:
-            self._say("off", f"error ({exc})  |  following the mouse")
+            self._say("off", f"error ({exc})  |  following the mouse", (str(exc),))
         finally:
             tracker.close()
             with self._lock:
@@ -687,23 +699,25 @@ class FingerHook:
         cv2 = tracking.cv2
         pw, ph = self.preview_size
         g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (pw, ph), interpolation=cv2.INTER_AREA)
-        g >>= 1                                   # darker, so the hand lines stand out
-        x0, y0, x1, y1 = tracking.ZONE            # the part of the image mapped to the screen
-        cv2.rectangle(g, (round(x0 * pw), round(y0 * ph)), (round(x1 * pw), round(y1 * ph)), 70, 1)
+        g = cv2.convertScaleAbs(g, alpha=0.8)     # a bit darker, so the hand lines stand out
+        x0, y0, x1, y1 = tracking.ZONE            # the part of the image mapped to the whole screen
+        cv2.rectangle(g, (round(x0 * pw), round(y0 * ph)), (round(x1 * pw), round(y1 * ph)), 150, 1)
         if tracker.visible:
             kx, ky = pw / tracker.w, ph / tracker.h
             pts = [(round(px * kx), round(py * ky)) for px, py in tracker.pts]
             for c in tracker.connections:
-                cv2.line(g, pts[c.start], pts[c.end], 200, 1, cv2.LINE_AA)
+                cv2.line(g, pts[c.start], pts[c.end], 235, 1, cv2.LINE_AA)
+            for p in pts:
+                cv2.circle(g, p, 2, 180, -1, cv2.LINE_AA)
             tip = (round(tracker.sx * kx), round(tracker.sy * ky))
-            cv2.circle(g, tip, 4, 255, -1 if tracker.pinching else 1, cv2.LINE_AA)
+            cv2.circle(g, tip, 9 if tracker.pinching else 7, 255, -1 if tracker.pinching else 2, cv2.LINE_AA)
         return g
 
     def poll(self) -> FingerState:
         with self._lock:
             messages, self._messages = self._messages, []
             return FingerState(self._status, self._point, self._pinches, self._pinching,
-                               self._fps, self._preview, messages)
+                               self._fps, self._preview, messages, self._detail)
 
     def close(self) -> None:
         self._stop.set()
@@ -717,25 +731,21 @@ BG, WHITE, GREY, DIM, FAINT = (0, 0, 0), (236, 236, 236), (150, 150, 150), (78, 
 
 
 class InfoPanel:
-    """Mouse position and gaze state, in black and white Segoe UI Light."""
+    """Finger or mouse position, camera view and gaze state, in black and white Segoe UI Light."""
 
     def __init__(self, width: int, height: int) -> None:
         self.surf = pygame.Surface((width, height))
         self.w, self.h = width, height
         k = min(height / 888.0, width / 448.0)
         self.pad = round(40 * k)
-        self.f_big = segoe(LIGHT_FONT, round(68 * k))
-        self.f_mid = segoe(LIGHT_FONT, round(40 * k))
+        self.f_big = segoe(LIGHT_FONT, round(54 * k))
+        self.f_mid = segoe(LIGHT_FONT, round(34 * k))
         self.f_val = segoe(GLYPH_FONT, round(19 * k))
         self.f_lab = segoe(LIGHT_FONT, round(19 * k))
         self.row_h = round(self.f_val.get_linesize() * 1.25)
-        self.trail: deque = deque(maxlen=48)
-        # gaze map square, and the camera preview in the free corner to its right (under the legend)
-        self.map_side = min(width - 2 * self.pad, round(0.22 * height))
-        self.legend_x = self.pad + self.map_side + round(self.pad * 0.6)
-        pw = (width - self.pad - self.legend_x) // 4 * 4
-        pw = min(pw, (self.map_side - 2 * self.row_h) * 4 // 3 // 4 * 4)
-        self.preview_size = (pw, pw * 3 // 4) if pw >= 32 else None
+        # camera view: the full column width, 4:3 (width a multiple of 4 for the 8-bit surface)
+        pw = (width - 2 * self.pad) // 4 * 4
+        self.preview_size = (pw, pw * 3 // 4)
 
     def _text(self, font, s: str, color, **anchor) -> pygame.Rect:
         img = font.render(s, True, color, BG)
@@ -757,37 +767,31 @@ class InfoPanel:
         r2 = self._text(self.f_lab, lb, GREY, topleft=(x + half + 2, r.bottom - 4))
         return r2.bottom
 
-    def _gaze_map(self, y: int, eye: TrackEye, cam: Optional[FingerState]) -> int:
-        side = self.map_side
-        box = pygame.Rect(self.pad, y, side, side)
+    def _camera(self, y: int, cam: Optional[FingerState]) -> int:
+        """Live camera view with the hand drawn on it, or the reason the camera is off."""
+        pw, ph = self.preview_size
+        box = pygame.Rect(self.pad - 1, y, pw + 2, ph + 2)
         s = self.surf
-        pygame.draw.line(s, FAINT, (box.centerx, box.top), (box.centerx, box.bottom - 1))
-        pygame.draw.line(s, FAINT, (box.left, box.centery), (box.right - 1, box.centery))
+        if cam is not None and cam.status == "on" and cam.preview is not None:
+            img = pygame.image.frombuffer(cam.preview, (pw, ph), "P")
+            img.set_palette(PREVIEW_GREYS)
+            s.blit(img, (box.x + 1, box.y + 1))
+            pygame.draw.rect(s, WHITE if cam.point is not None else DIM, box, 1)
+            if cam.point is None:
+                self._text(self.f_lab, "  show your hand to the camera  ", WHITE,
+                           midbottom=(box.centerx, box.bottom - 10))
+            return box.bottom
         pygame.draw.rect(s, DIM, box, 1)
-
-        def at(yaw: float, pitch: float) -> Tuple[int, int]:
-            return (round(box.centerx + yaw / GAZE_MAX * (side / 2 - 8)),
-                    round(box.centery + pitch / GAZE_MAX * (side / 2 - 8)))
-
-        self.trail.append(at(eye.yaw, eye.pitch))
-        n = len(self.trail)
-        for i, p in enumerate(self.trail):
-            g = 40 + round(120 * i / max(1, n - 1))
-            s.fill((g, g, g), (p[0], p[1], 2, 2))
-        pygame.draw.circle(s, GREY, at(eye.target_yaw, eye.target_pitch), 8, 1)   # requested by the cursor
-        pygame.draw.circle(s, WHITE, at(eye.yaw, eye.pitch), 5)                    # smoothed gaze
-        lx = self.legend_x
-        self._text(self.f_lab, "target", GREY, topleft=(lx, box.top))
-        self._text(self.f_lab, "gaze", WHITE, topleft=(lx, box.top + self.row_h))
-        if cam is not None and cam.status != "off" and self.preview_size:
-            pw, ph = self.preview_size
-            frame = pygame.Rect(0, 0, pw + 2, ph + 2)
-            frame.bottomleft = (lx - 1, box.bottom)
-            if cam.preview is not None:
-                img = pygame.image.frombuffer(cam.preview, (pw, ph), "P")
-                img.set_palette(PREVIEW_GREYS)
-                s.blit(img, (frame.x + 1, frame.y + 1))
-            pygame.draw.rect(s, WHITE if cam.point is not None else DIM, frame, 1)
+        if cam is None:
+            lines: Tuple[str, ...] = ("Camera off (--mouse).",)
+        elif cam.status == "off":
+            lines = ("Camera off.",) + cam.detail
+        else:
+            lines = ("Camera starting...",)
+        ty = box.centery - len(lines) * self.row_h // 2
+        for i, line in enumerate(lines):
+            self._text(self.f_lab, line, WHITE if i == 0 else GREY, midtop=(box.centerx, ty))
+            ty += self.row_h
         return box.bottom
 
     def draw(self, eye: TrackEye, cursor, client, lid_open: float, blinks: int, fps: float,
@@ -807,20 +811,16 @@ class InfoPanel:
             head = "Mouse   ·   no hand in view"
         y = self._text(self.f_lab, head, GREY, topleft=(x, self.pad)).bottom
         y = self._pair(y, self.f_big, f"{cursor[0]:.0f}", f"{cursor[1]:.0f}", "x", "y") + gap // 2
-        ox, oy, sx, sy = client
-        wx, wy = (cursor[0] - ox) / sx, (cursor[1] - oy) / sy
-        inside = 0 <= wx < WIN_W and 0 <= wy < HEIGHT
-        y = self._row(y, "In window", f"{wx:.0f}, {wy:.0f}" if inside else "outside")
-        ex, ey = cursor[0] - (ox + GLOBE_CX * sx), cursor[1] - (oy + GLOBE_CY * sy)
-        y = self._row(y, "From eye centre", f"{ex:+.0f}, {ey:+.0f}") + gap
+        y = self._camera(y, cam) + gap
 
         y = self._text(self.f_lab, "Gaze", GREY, topleft=(x, y)).bottom
         y = self._pair(y, self.f_mid, f"{math.degrees(eye.yaw):+.1f}°", f"{math.degrees(eye.pitch):+.1f}°",
                        "horizontal", "vertical") + gap // 2
-        y = self._gaze_map(y, eye, cam) + gap
 
+        ox, oy, sx, sy = client
+        ex, ey = cursor[0] - (ox + GLOBE_CX * sx), cursor[1] - (oy + GLOBE_CY * sy)
+        y = self._row(y, "From eye centre", f"{ex:+.0f}, {ey:+.0f}")
         pupil_d = 2.0 * GLOBE_R * math.sin(RHO_IRIS) * PUPIL_FRAC * eye.pupil_scale
-        y = self._row(y, "Pupil centre", f"{eye.pupil_screen[0]:.0f}, {eye.pupil_screen[1]:.0f}")
         y = self._row(y, "Pupil", f"{eye.pupil_scale:.2f}×   Ø {pupil_d:.0f} px")
         y = self._row(y, "Cursor → pupil", f"{eye.cursor_pupil_px:.0f} px")
         y = self._row(y, "Lid opening", f"{eye.opening * 100:.0f} %")
@@ -832,7 +832,12 @@ class InfoPanel:
         if eye.threat > 0.0:
             pygame.draw.line(s, WHITE, (x0, ym), (x0 + round((x1 - x0) * eye.threat), ym), 2)
         y += self.row_h
-        state = "[CLICK!]" if eye.clicking else ("OVERDRIVE" if eye.overdrive else "calm")
+        if eye.clicking:
+            state = "[CLICK!]"
+        elif eye.held:
+            state = "shut (held)"
+        else:
+            state = "OVERDRIVE" if eye.overdrive else "calm"
         if eye.squint > 0.15 and not eye.clicking:
             state += "  ·  squint"
         if cam is not None and cam.pinching:
@@ -880,7 +885,12 @@ T_WHITE, T_GREY, T_BOLD, T_RESET = "\x1b[97m", "\x1b[37m", "\x1b[1;97m", "\x1b[0
 
 
 def mouse_line(cursor, yaw, pitch, pupil, eye: TrackEye, finger: bool = False) -> str:
-    suffix = "  [CLICK!]" if eye.clicking else ("  [OVERDRIVE]" if eye.overdrive else "")
+    if eye.clicking:
+        suffix = "  [CLICK!]"
+    elif eye.held:
+        suffix = "  [SHUT]"
+    else:
+        suffix = "  [OVERDRIVE]" if eye.overdrive else ""
     color = T_BOLD if eye.overdrive else T_GREY
     tag = "[FINGER]" if finger else "[MOUSE] "
     return (f"\r\x1b[2K{color}{tag} x={cursor[0]:04d} y={cursor[1]:04d}  |  "
@@ -910,6 +920,7 @@ def main() -> None:
     mouse = cursor = (0, 0)
     cam: Optional[FingerState] = None
     pinches_seen = 0
+    mouse_held = False
     blinks, prev_open = 0, LID_MAX
     running = True
     try:
@@ -917,11 +928,14 @@ def main() -> None:
             now = time.perf_counter()
             t, dt, last = now - t0, min(now - last, 0.1), now
             for event in pygame.event.get():
-                if event.type == pygame.QUIT:
+                if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                     running = False
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     eye.start_blink(t)
+                    mouse_held = True
                     next_log = 0.0
+                elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                    mouse_held = False
             mouse = cursor_pos(mouse)
             cursor = mouse
             if finger is not None:
@@ -935,6 +949,7 @@ def main() -> None:
                     eye.start_blink(t)
                     next_log = 0.0
                 pinches_seen = cam.pinches
+            eye.held = mouse_held or (cam is not None and cam.pinching)   # held: the eye stays shut
             client = client_geometry(hwnd)
             yaw, pitch, pupil, lid_open, threat = eye.update(t, dt, cursor, client)
             blinks += lid_open < 0.1 <= prev_open

@@ -11,10 +11,12 @@ py -3.12 -m pip install numpy pygame opencv-python mediapipe
 py -3.12 trackEye.py
 ```
 
-- Show your hand to the webcam: the eye looks at the tip of your index finger. Hide it and the eye goes back to the mouse.
-- Pinch thumb and index together, or left click, to make it blink.
+- The camera view sits in the info column. Show your hand: the eye looks at the tip of your index finger. Hide it and the eye goes back to the mouse.
+- Pinch thumb and index together, or left click, to make it blink. Keep the pinch (or the button) held and the eye stays shut until you let go.
 - Keep the finger or cursor on the pupil for a second or two to trigger OVERDRIVE.
-- `py -3.12 trackEye.py --mouse` keeps the webcam off. Without `opencv-python` and `mediapipe`, the eye simply follows the mouse.
+- Esc or the close button quits.
+- `py -3.12 trackEye.py --mouse` keeps the webcam off. Without `opencv-python` and `mediapipe`, the eye simply follows the mouse and the camera box says why.
+- In VS Code, the ▶ button uses the selected interpreter: pick Python 3.12 with Ctrl+Shift+P → *Python: Select Interpreter*.
 
 The webcam needs `hand_landmarker.task` (the MediaPipe hand model) next to the scripts.
 
