@@ -5,11 +5,13 @@ Finger tracker: follows the tip of your index finger with the webcam
 Run:   py -3.12 tracking.py
 
 Keys in the "cam" window:
-    m   your finger drives the mouse (so TrackEye follows your finger too)
+    m   your finger drives the mouse
     q   quit (Esc or closing the window works too)
 
 Pinch thumb and index together: the green circle fills and "PINCH" appears.
 Hide your hand and the mouse is left alone.
+
+trackEye.py imports FingerTracker from here, so the eye can follow your finger directly.
 """
 
 import ctypes
@@ -22,8 +24,10 @@ try:
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
 except ImportError as exc:
-    raise SystemExit(f"{exc}\nRun it with Python 3.12, where OpenCV and MediaPipe are installed:\n"
-                     "    py -3.12 tracking.py")
+    if __name__ == "__main__":
+        raise SystemExit(f"{exc}\nRun it with Python 3.12, where OpenCV and MediaPipe are installed:\n"
+                         "    py -3.12 tracking.py")
+    raise
 
 # ----------------------------------------------------------------- settings
 CAMERA_INDEX = 0                      # 0 = first webcam; try 1 if you have several
@@ -94,106 +98,152 @@ def label(img, text, org, scale=0.55):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, WHITE, 1, cv2.LINE_AA)
 
 
+class FingerTracker:
+    """Webcam + hand detector + smoothing + pinch. Call step() once per camera image, then read:
+    visible, sx/sy (smoothed index tip, camera pixels), pts (21 points), pinching, pinches, fps."""
+
+    def __init__(self, camera_index=CAMERA_INDEX):
+        if not os.path.exists(MODEL_PATH):
+            raise RuntimeError(f"model not found: {MODEL_PATH}")
+
+        # 1. webcam
+        self.cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+        if not self.cap.isOpened():
+            self.cap.release()
+            raise RuntimeError(f"could not open camera {camera_index} (used by another app?)")
+
+        # 2. hand detector, in VIDEO mode (uses the previous image to track faster)
+        options = vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=MODEL_PATH),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
+            min_hand_detection_confidence=0.5,
+            min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        try:
+            self.detector = vision.HandLandmarker.create_from_options(options)
+        except Exception:
+            self.cap.release()
+            raise
+        self.connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
+
+        self.fx, self.fy = OneEuro(), OneEuro()
+        self.sx = self.sy = 0.0               # smoothed index tip (camera pixels)
+        self.pts = []                         # the 21 hand points (camera pixels)
+        self.w, self.h = FRAME_W, FRAME_H
+        self.visible = False
+        self.pinching = False
+        self.pinches = 0                      # pinches since the start
+        self.fps = 0.0
+        self.last = time.perf_counter()
+        self.last_seen = -1.0                 # last time a hand was seen
+        self.ts = 0                           # timestamp in ms, must always go up
+
+    def step(self, draw=True):
+        """Reads and analyses one camera image. Returns it mirrored (annotated if draw), or None
+        if the camera stopped sending images."""
+        ok, frame = self.cap.read()
+        now = time.perf_counter()
+        dt = max(now - self.last, 1e-3)
+        self.last = now
+        if not ok:
+            return None
+
+        # 3. mirror the image (like a mirror, your right is on the right) and detect
+        frame = cv2.flip(frame, 1)
+        self.h, self.w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        self.ts = max(self.ts + 1, int(now * 1000))
+        result = self.detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self.ts)
+        self.visible = bool(result.hand_landmarks)
+
+        if self.visible:
+            # 4. the 21 points, from 0..1 to pixels
+            pts = [(int(p.x * self.w), int(p.y * self.h)) for p in result.hand_landmarks[0]]
+            self.pts = pts
+
+            # 5. index tip, smoothed (filters restart when the hand comes back)
+            x, y = pts[INDEX_TIP]
+            if now - self.last_seen > LOST_AFTER:
+                self.fx.reset()
+                self.fy.reset()
+            self.sx, self.sy = self.fx(x, dt), self.fy(y, dt)
+            self.last_seen = now
+
+            # 6. pinch: thumb-index gap divided by hand size, so distance to the camera does not matter
+            hand_size = max(1.0, math.dist(pts[WRIST], pts[MIDDLE_BASE]))
+            ratio = math.dist(pts[THUMB_TIP], pts[INDEX_TIP]) / hand_size
+            if self.pinching and ratio > PINCH_OFF:
+                self.pinching = False
+            elif not self.pinching and ratio < PINCH_ON:
+                self.pinching = True
+                self.pinches += 1
+        else:
+            self.pinching = False
+
+        self.fps = 1.0 / dt if self.fps == 0.0 else 0.9 * self.fps + 0.1 / dt
+        if draw:
+            self.draw(frame)
+        return frame
+
+    def draw(self, frame):
+        """Zone, skeleton, raw tip (red dot) and smoothed tip (green circle, filled when pinching)."""
+        x0, y0, x1, y1 = ZONE
+        cv2.rectangle(frame, (int(x0 * self.w), int(y0 * self.h)), (int(x1 * self.w), int(y1 * self.h)), GRAY, 1)
+        if not self.visible:
+            label(frame, "show your hand", (10, self.h - 14))
+            return
+        pts = self.pts
+        for c in self.connections:
+            cv2.line(frame, pts[c.start], pts[c.end], WHITE, 1, cv2.LINE_AA)
+        for p in pts:
+            cv2.circle(frame, p, 3, GRAY, -1, cv2.LINE_AA)
+        cv2.circle(frame, pts[INDEX_TIP], 4, RED, -1, cv2.LINE_AA)
+        sx, sy = int(self.sx), int(self.sy)
+        cv2.circle(frame, (sx, sy), 14 if self.pinching else 10, GREEN, -1 if self.pinching else 2, cv2.LINE_AA)
+        if self.pinching:
+            label(frame, "PINCH", (sx + 18, sy - 18))
+
+    def screen_point(self):
+        """Smoothed index tip in screen pixels."""
+        return to_screen(self.sx, self.sy, self.w, self.h)
+
+    def close(self):
+        self.detector.close()
+        self.cap.release()
+
+
 def main():
-    if not os.path.exists(MODEL_PATH):
-        raise SystemExit(f"Model not found: {MODEL_PATH}\n"
-                         "Put hand_landmarker.task in the same folder as tracking.py.")
-
-    # 1. webcam
-    cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
-    if not cap.isOpened():
-        raise SystemExit("Could not open the webcam (is another app using it? try CAMERA_INDEX = 1).")
-
-    # 2. hand detector, in VIDEO mode (uses the previous frame to track faster)
-    options = vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=MODEL_PATH),
-        running_mode=vision.RunningMode.VIDEO,
-        num_hands=1,
-        min_hand_detection_confidence=0.5,
-        min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
-    )
-    detector = vision.HandLandmarker.create_from_options(options)
-    connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
-
-    fx, fy = OneEuro(), OneEuro()
-    sx = sy = 0.0                     # smoothed finger position (camera pixels)
-    last = time.perf_counter()
-    last_seen = -1.0                  # last time a hand was seen
-    ts = 0                            # timestamp in ms, must always go up
-    pinching = False
+    try:
+        tracker = FingerTracker()
+    except RuntimeError as exc:
+        raise SystemExit(f"[TRACK] {exc}")
     follow_mouse = False
-    fps = 0.0
 
     print(f"[TRACK] camera {CAMERA_INDEX} :: screen {SCREEN_W}x{SCREEN_H}")
     print("[TRACK] keys in the cam window: m = finger drives the mouse, q = quit")
 
     try:
         while True:
-            ok, frame = cap.read()
-            now = time.perf_counter()
-            dt = max(now - last, 1e-3)
-            last = now
-            if not ok:
+            frame = tracker.step()
+            if frame is None:
                 print("[TRACK] the camera stopped sending images")
                 break
-
-            # 3. mirror the image (like a mirror, your right is on the right) and detect
-            frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            ts = max(ts + 1, int(now * 1000))
-            result = detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
-            visible = bool(result.hand_landmarks)
-
-            if visible:
-                # 4. the 21 points, from 0..1 to pixels, and the skeleton
-                pts = [(int(p.x * w), int(p.y * h)) for p in result.hand_landmarks[0]]
-                for c in connections:
-                    cv2.line(frame, pts[c.start], pts[c.end], WHITE, 1, cv2.LINE_AA)
-                for p in pts:
-                    cv2.circle(frame, p, 3, GRAY, -1, cv2.LINE_AA)
-
-                # 5. index tip, smoothed (filters restart when the hand comes back)
-                x, y = pts[INDEX_TIP]
-                if now - last_seen > LOST_AFTER:
-                    fx.reset()
-                    fy.reset()
-                sx, sy = fx(x, dt), fy(y, dt)
-                last_seen = now
-
-                # 6. pinch: thumb-index gap divided by hand size, so distance to the camera does not matter
-                hand_size = max(1.0, math.dist(pts[WRIST], pts[MIDDLE_BASE]))
-                ratio = math.dist(pts[THUMB_TIP], pts[INDEX_TIP]) / hand_size
-                if pinching and ratio > PINCH_OFF:
-                    pinching = False
-                elif not pinching and ratio < PINCH_ON:
-                    pinching = True
-
-                # raw tip (red dot) and smoothed tip (green circle, filled when pinching)
-                cv2.circle(frame, (x, y), 4, RED, -1, cv2.LINE_AA)
-                cv2.circle(frame, (int(sx), int(sy)), 14 if pinching else 10, GREEN,
-                           -1 if pinching else 2, cv2.LINE_AA)
-                if pinching:
-                    label(frame, "PINCH", (int(sx) + 18, int(sy) - 18))
-            else:
-                pinching = False
-                label(frame, "show your hand", (10, h - 14))
 
             # 7. finger -> mouse (only while a hand is visible)
-            if follow_mouse and visible:
-                user32.SetCursorPos(*to_screen(sx, sy, w, h))
+            if follow_mouse:
+                x0, y0, x1, y1 = ZONE
+                cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)), WHITE, 1)
+                if tracker.visible:
+                    user32.SetCursorPos(*tracker.screen_point())
 
-            # zone used for the mouse: white when mouse control is on
-            x0, y0, x1, y1 = ZONE
-            cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)),
-                          WHITE if follow_mouse else GRAY, 1)
-
-            # 8. fps (smoothed) and status line
-            fps = 1.0 / dt if fps == 0.0 else 0.9 * fps + 0.1 / dt
-            label(frame, f"{fps:3.0f} fps  |  mouse {'ON' if follow_mouse else 'OFF'} (m)  |  q quit", (10, 22))
+            # 8. status line
+            label(frame, f"{tracker.fps:3.0f} fps  |  mouse {'ON' if follow_mouse else 'OFF'} (m)  |  q quit",
+                  (10, 22))
 
             cv2.imshow(WINDOW, frame)
             key = cv2.waitKey(1) & 0xFF
@@ -205,8 +255,7 @@ def main():
             if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
-        detector.close()
-        cap.release()
+        tracker.close()
         cv2.destroyAllWindows()
 
 
