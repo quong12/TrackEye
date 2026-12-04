@@ -1,7 +1,7 @@
-"""Eye - Crimson: a close-up spherical ASCII eye that follows the mouse, in black and white,
+"""TrackEye: a close-up spherical ASCII eye that follows the mouse, in black and white,
 with a live info column.
 
-Run: python crimson_eye.py   (Windows, Python 3.12, numpy + pygame)
+Run: python trackEye.py   (Windows, Python 3.12, numpy + pygame)
 """
 from __future__ import annotations
 
