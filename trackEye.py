@@ -232,7 +232,7 @@ def build_atlas() -> Tuple[np.ndarray, list]:
 # --------------------------------------------------------------------------
 # The eye
 # --------------------------------------------------------------------------
-class CrimsonEye:
+class TrackEye:
     def __init__(self) -> None:
         self.yaw = self.pitch = 0.0
         self.pupil_scale = 1.0
@@ -658,7 +658,7 @@ class InfoPanel:
         r2 = self._text(self.f_lab, lb, GREY, topleft=(x + half + 2, r.bottom - 4))
         return r2.bottom
 
-    def _gaze_map(self, y: int, eye: CrimsonEye) -> int:
+    def _gaze_map(self, y: int, eye: TrackEye) -> int:
         side = min(self.w - 2 * self.pad, round(0.22 * self.h))
         box = pygame.Rect(self.pad, y, side, side)
         s = self.surf
@@ -682,7 +682,7 @@ class InfoPanel:
         self._text(self.f_lab, "gaze", WHITE, topleft=(lx, box.top + self.row_h))
         return box.bottom
 
-    def draw(self, eye: CrimsonEye, cursor, client, lid_open: float, blinks: int, fps: float) -> None:
+    def draw(self, eye: TrackEye, cursor, client, lid_open: float, blinks: int, fps: float) -> None:
         s, x = self.surf, self.pad
         s.fill(BG)
         pygame.draw.line(s, FAINT, (0, 0), (0, self.h))
@@ -760,7 +760,7 @@ def make_icon() -> pygame.Surface:
 T_WHITE, T_GREY, T_BOLD, T_RESET = "\x1b[97m", "\x1b[37m", "\x1b[1;97m", "\x1b[0m"
 
 
-def mouse_line(cursor, yaw, pitch, pupil, eye: CrimsonEye) -> str:
+def mouse_line(cursor, yaw, pitch, pupil, eye: TrackEye) -> str:
     suffix = "  [CLICK!]" if eye.clicking else ("  [OVERDRIVE]" if eye.overdrive else "")
     color = T_BOLD if eye.overdrive else T_GREY
     return (f"\r\x1b[2K{color}[MOUSE]  x={cursor[0]:04d} y={cursor[1]:04d}  |  "
@@ -771,15 +771,15 @@ def main() -> None:
     enable_ansi()
     os.environ["SDL_VIDEO_WINDOW_POS"] = f"{WINDOW_POS[0]},{WINDOW_POS[1]}"
     pygame.init()
-    pygame.display.set_caption("Eye - Crimson")
+    pygame.display.set_caption("TrackEye")
     pygame.display.set_icon(make_icon())
     screen = pygame.display.set_mode((WIN_W, HEIGHT))
     screen.fill(BG)
     hwnd = pygame.display.get_wm_info()["window"]
-    eye = CrimsonEye()
+    eye = TrackEye()
     panel = InfoPanel(PANEL_W, HEIGHT)
 
-    print(f"{T_WHITE}[ENGINE] Eye - Crimson :: 3D Spherical Ink ASCII ({ROWS * COLS:,} glyphs){T_RESET}")
+    print(f"{T_WHITE}[ENGINE] TrackEye :: 3D Spherical Ink ASCII ({ROWS * COLS:,} glyphs){T_RESET}")
     print(f"{T_GREY}[SHADER] Gothic 3-Tone Xerox Ramp  |  {FPS:.1f} FPS  |  Cursor Hook: ON{T_RESET}")
 
     clock = pygame.time.Clock()
