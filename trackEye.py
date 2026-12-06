@@ -3,6 +3,8 @@ in black and white, with a live info column.
 
 Run: py -3.12 trackEye.py           (Windows, Python 3.12, numpy + pygame)
      py -3.12 trackEye.py --mouse   (mouse only, the webcam stays off)
+     python3 trackEye.py            (Ubuntu / Linux; on a Wayland session the eye only sees the mouse over
+                                     its own window, the finger works everywhere)
 
 With opencv-python + mediapipe installed and hand_landmarker.task next to this file, the webcam
 starts in the background and shows in the info column: the eye looks at your finger while a hand
@@ -18,7 +20,6 @@ import random
 import sys
 import threading
 import time
-from ctypes import wintypes
 from typing import List, NamedTuple, Optional, Tuple
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -26,37 +27,118 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import numpy as np
 import pygame
 
+IS_WINDOWS = os.name == "nt"              # Windows: Win32. Elsewhere (Ubuntu / Linux): X11, or pygame alone
+if IS_WINDOWS:
+    from ctypes import wintypes
+# Wayland session (Ubuntu's default): no program may read the mouse outside its own windows
+WAYLAND = not IS_WINDOWS and (os.environ.get("XDG_SESSION_TYPE") == "wayland" or "WAYLAND_DISPLAY" in os.environ)
+RUN_HINT = "py -3.12 trackEye.py" if IS_WINDOWS else "python3 trackEye.py"
+LINUX_MARGIN = (80, 110)                  # Linux: room left for the dock, the top bar and the title bar (px)
+
 
 # --------------------------------------------------------------------------
-# Win32: DPI, screen size, cursor and client area in the same coordinate space
+# Screen: DPI, screen size, cursor and client area in the same coordinate space
+# (Windows: Win32. Linux: X11, which also runs under Wayland through XWayland)
 # --------------------------------------------------------------------------
 class POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-user32 = ctypes.windll.user32
-user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
-user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32 = ctypes.windll.user32 if IS_WINDOWS else None
+if IS_WINDOWS:
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 
 
 def enable_dpi_awareness() -> None:
+    if not IS_WINDOWS:
+        return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except (AttributeError, OSError):
         user32.SetProcessDPIAware()
 
 
+class X11:
+    """Linux: the two Xlib calls TrackEye needs, the mouse and where a window sits on the screen.
+    display() gives None without libX11 or without an X server (Wayland without XWayland)."""
+    _opened = False
+    _display: Optional["X11"] = None
+    _on_error = None                      # kept alive: Xlib calls it
+
+    def __init__(self, lib, display) -> None:
+        self.lib, self.display = lib, display
+        self.root = lib.XDefaultRootWindow(display)
+
+    @classmethod
+    def display(cls) -> Optional["X11"]:
+        if cls._opened:
+            return cls._display
+        cls._opened = True
+        if IS_WINDOWS:
+            return None
+        import ctypes.util
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        except OSError:
+            return None
+        ulong, cint, ptr = ctypes.c_ulong, ctypes.c_int, ctypes.POINTER
+        lib.XOpenDisplay.argtypes, lib.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes, lib.XDefaultRootWindow.restype = [ctypes.c_void_p], ulong
+        lib.XQueryPointer.argtypes = [ctypes.c_void_p, ulong, ptr(ulong), ptr(ulong),
+                                      ptr(cint), ptr(cint), ptr(cint), ptr(cint), ptr(ctypes.c_uint)]
+        lib.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ulong, ulong, cint, cint,
+                                              ptr(cint), ptr(cint), ptr(ulong)]
+        # Xlib's own error handler quits the program (a window that just closed, say): ignore errors instead
+        cls._on_error = ctypes.CFUNCTYPE(cint, ctypes.c_void_p, ctypes.c_void_p)(lambda display, event: 0)
+        lib.XSetErrorHandler(cls._on_error)
+        display = lib.XOpenDisplay(None)
+        cls._display = cls(lib, display) if display else None
+        return cls._display
+
+    def pointer(self) -> Optional[Tuple[int, int]]:
+        """The mouse on the whole screen (under Wayland it only moves while over an X11 window)."""
+        root, child, mask = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
+        rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        ok = self.lib.XQueryPointer(self.display, self.root, ctypes.byref(root), ctypes.byref(child),
+                                    ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+                                    ctypes.byref(mask))
+        return (rx.value, ry.value) if ok else None
+
+    def origin(self, window: int) -> Optional[Tuple[int, int]]:
+        """Top-left corner of a window's inside, in screen pixels."""
+        x, y, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        ok = self.lib.XTranslateCoordinates(self.display, window, self.root, 0, 0,
+                                            ctypes.byref(x), ctypes.byref(y), ctypes.byref(child))
+        return (x.value, y.value) if ok else None
+
+
+def work_area():
+    """Room for the window's inside: (width, height, Win32 work area and frame, or None on Linux)."""
+    if IS_WINDOWS:
+        enable_dpi_awareness()
+        work, frame = wintypes.RECT(), wintypes.RECT()
+        user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)        # SPI_GETWORKAREA
+        user32.AdjustWindowRectEx(ctypes.byref(frame), 0x00CA0000, False, 0)  # title bar + borders
+        return ((work.right - work.left) - (frame.right - frame.left),
+                (work.bottom - work.top) - (frame.bottom - frame.top), (work, frame))
+    try:                                  # Linux: the first screen, minus the desktop's bars
+        pygame.display.init()
+        w, h = pygame.display.get_desktop_sizes()[0]
+    except (pygame.error, IndexError):    # no display at all
+        w, h = 1920, 1080
+    return w - LINUX_MARGIN[0], h - LINUX_MARGIN[1], None
+
+
 def screen_layout(cols: int, rows: int, eye_share: float):
     """Largest cells (aspect ~0.7) that keep the window inside the work area.
-    Returns (cell width, cell height, client area position)."""
-    enable_dpi_awareness()
-    work, frame = wintypes.RECT(), wintypes.RECT()
-    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)        # SPI_GETWORKAREA
-    user32.AdjustWindowRectEx(ctypes.byref(frame), 0x00CA0000, False, 0)  # title bar + borders
-    avail_w = (work.right - work.left) - (frame.right - frame.left)
-    avail_h = (work.bottom - work.top) - (frame.bottom - frame.top)
+    Returns (cell width, cell height, client area position; None on Linux, where SDL centres it)."""
+    avail_w, avail_h, win32 = work_area()
     cw = max(7, int(avail_w * eye_share / cols))
     ch = max(10, min(avail_h // rows, math.ceil(cw / 0.7)))
+    if win32 is None:
+        return cw, ch, None
+    work, frame = win32
     win_w, win_h = round(cols * cw / eye_share), rows * ch
     pos = (work.left - frame.left + max(0, (avail_w - win_w) // 2),
            work.top - frame.top + max(0, (avail_h - win_h) // 2))
@@ -127,10 +209,12 @@ PALETTE = np.array([(0, 0, 0), (46, 46, 46), (100, 100, 100), (240, 240, 240)], 
 GREYS = [(i, i, i) for i in range(256)]   # palette of the eye's 8-bit surface
 RAMP = " .:-=+*#%@A&8$"
 
-# Segoe UI (the Windows font), for the glyphs and the info column
+# Segoe UI (the Windows font), for the glyphs and the info column; elsewhere the first of these found
 FONT_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 GLYPH_FONT = "segoeui.ttf"                # Segoe UI
 LIGHT_FONT = "segoeuil.ttf"               # Segoe UI Light
+FONT_STAND_INS = {GLYPH_FONT: "segoeui,ubuntusans,ubuntu,dejavusans,liberationsans,freesans",
+                  LIGHT_FONT: "segoeuilight,ubuntulight,ubuntusans,ubuntu,dejavusans,liberationsans,freesans"}
 
 
 # --------------------------------------------------------------------------
@@ -211,7 +295,9 @@ def build_iris_texture(size: int = 512, seed: int = 7) -> Tuple[np.ndarray, np.n
 # --------------------------------------------------------------------------
 def segoe(file: str, size: int) -> pygame.font.Font:
     path = os.path.join(FONT_DIR, file)
-    return pygame.font.Font(path, size) if os.path.exists(path) else pygame.font.SysFont("segoeui", size)
+    if os.path.exists(path):
+        return pygame.font.Font(path, size)
+    return pygame.font.SysFont(FONT_STAND_INS.get(file, "segoeui"), size)   # Linux: Ubuntu, DejaVu...
 
 
 def build_atlas() -> Tuple[np.ndarray, list]:
@@ -669,9 +755,9 @@ class FingerHook:
             tracker = tracking.FingerTracker()
         except ImportError as exc:                # this Python has no OpenCV / MediaPipe
             self._say("off", f"OFF ({exc} in Python {version})  |  following the mouse  |  "
-                             "run it with:  py -3.12 trackEye.py",
+                             f"run it with:  {RUN_HINT}",
                       ("OpenCV / MediaPipe are missing", f"in Python {version}.",
-                       "Run it with:  py -3.12 trackEye.py"))
+                       f"Run it with:  {RUN_HINT}"))
             return
         except Exception as exc:                  # no model file, no camera...
             self._say("off", f"OFF ({exc})  |  following the mouse", (str(exc),))
@@ -849,6 +935,9 @@ class InfoPanel:
 
 
 def enable_ansi() -> None:
+    """Colours in the Windows console (Linux terminals already understand them)."""
+    if not IS_WINDOWS:
+        return
     k32 = ctypes.windll.kernel32
     handle = k32.GetStdHandle(-11)
     mode = wintypes.DWORD()
@@ -856,12 +945,33 @@ def enable_ansi() -> None:
         k32.SetConsoleMode(handle, mode.value | 0x0004)
 
 
-def cursor_pos(last):
-    p = POINT()
-    return (p.x, p.y) if user32.GetCursorPos(ctypes.byref(p)) else last
+def global_mouse() -> bool:
+    """True when the mouse can be read anywhere on the screen: Windows, or Linux on an X11 (Xorg) session."""
+    return IS_WINDOWS or (not WAYLAND and X11.display() is not None)
+
+
+def cursor_pos(last, client=(0, 0, 1.0, 1.0)):
+    """The mouse in screen pixels. Where it cannot be read outside the window (Wayland), only while it is
+    over the window (client = client_geometry()); elsewhere the last position stays."""
+    if IS_WINDOWS:
+        p = POINT()
+        return (p.x, p.y) if user32.GetCursorPos(ctypes.byref(p)) else last
+    if global_mouse():
+        return X11.display().pointer() or last
+    if not pygame.mouse.get_focused():
+        return last
+    mx, my = pygame.mouse.get_pos()
+    ox, oy, sx, sy = client
+    return round(ox + mx * sx), round(oy + my * sy)
 
 
 def client_geometry(hwnd):
+    """(x, y, sx, sy): the window's inside, top-left corner on the screen and scale (Windows DPI).
+    hwnd = pygame.display.get_wm_info().get("window"): a Win32 handle, or an X11 window id on Linux."""
+    if not IS_WINDOWS:
+        x11 = X11.display()
+        origin = x11.origin(hwnd) if x11 is not None and hwnd else None
+        return (*(origin or (0, 0)), 1.0, 1.0)   # pure Wayland: a window cannot know where it is
     origin, rect = POINT(0, 0), wintypes.RECT()
     user32.ClientToScreen(hwnd, ctypes.byref(origin))
     user32.GetClientRect(hwnd, ctypes.byref(rect))
@@ -899,13 +1009,16 @@ def mouse_line(cursor, yaw, pitch, pupil, eye: TrackEye, finger: bool = False) -
 
 def main() -> None:
     enable_ansi()
-    os.environ["SDL_VIDEO_WINDOW_POS"] = f"{WINDOW_POS[0]},{WINDOW_POS[1]}"
+    if WINDOW_POS is None:                 # Linux: centred, the desktop knows where its bars are
+        os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
+    else:
+        os.environ["SDL_VIDEO_WINDOW_POS"] = f"{WINDOW_POS[0]},{WINDOW_POS[1]}"
     pygame.init()
     pygame.display.set_caption("TrackEye")
     pygame.display.set_icon(make_icon())
     screen = pygame.display.set_mode((WIN_W, HEIGHT))
     screen.fill(BG)
-    hwnd = pygame.display.get_wm_info()["window"]
+    hwnd = pygame.display.get_wm_info().get("window")   # None with SDL's Wayland driver
     eye = TrackEye()
     panel = InfoPanel(PANEL_W, HEIGHT)
 
@@ -913,6 +1026,10 @@ def main() -> None:
     print(f"{T_GREY}[SHADER] Gothic 3-Tone Xerox Ramp  |  {FPS:.1f} FPS  |  Cursor Hook: ON{T_RESET}")
     finger = None if "--mouse" in sys.argv[1:] else FingerHook(panel.preview_size)
     print(f"{T_GREY}[CAMERA] Finger Hook: {'starting...' if finger else 'OFF (--mouse)'}{T_RESET}")
+    if not global_mouse():
+        why = "Wayland session" if WAYLAND else "no X11 (libX11)"
+        print(f"{T_GREY}[CURSOR] {why}: the mouse is only seen over this window "
+              f"(log in with \"Ubuntu on Xorg\" to follow it everywhere){T_RESET}")
 
     clock = pygame.time.Clock()
     t0 = last = time.perf_counter()
@@ -936,7 +1053,8 @@ def main() -> None:
                     next_log = 0.0
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                     mouse_held = False
-            mouse = cursor_pos(mouse)
+            client = client_geometry(hwnd)
+            mouse = cursor_pos(mouse, client)
             cursor = mouse
             if finger is not None:
                 cam = finger.poll()
@@ -950,7 +1068,6 @@ def main() -> None:
                     next_log = 0.0
                 pinches_seen = cam.pinches
             eye.held = mouse_held or (cam is not None and cam.pinching)   # held: the eye stays shut
-            client = client_geometry(hwnd)
             yaw, pitch, pupil, lid_open, threat = eye.update(t, dt, cursor, client)
             blinks += lid_open < 0.1 <= prev_open
             prev_open = lid_open

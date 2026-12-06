@@ -2,10 +2,11 @@
 Finger tracker: follows the tip of your index finger with the webcam
 (MediaPipe Hand Landmarker, model file hand_landmarker.task next to this script).
 
-Run:   py -3.12 tracking.py
+Run:   py -3.12 tracking.py      (Windows)
+       python3 tracking.py       (Ubuntu / Linux)
 
 Keys in the "cam" window:
-    m   your finger drives the mouse
+    m   your finger drives the mouse (Linux: only on an X11 / Xorg session, Wayland forbids it)
     q   quit (Esc or closing the window works too)
 
 Pinch thumb and index together: the green circle fills and "PINCH" appears.
@@ -15,6 +16,7 @@ trackEye.py imports FingerTracker from here, so the eye can follow your finger d
 """
 
 import ctypes
+import ctypes.util
 import math
 import os
 import time
@@ -25,8 +27,8 @@ try:
     from mediapipe.tasks.python import BaseOptions, vision
 except ImportError as exc:
     if __name__ == "__main__":
-        raise SystemExit(f"{exc}\nRun it with Python 3.12, where OpenCV and MediaPipe are installed:\n"
-                         "    py -3.12 tracking.py")
+        raise SystemExit(f"{exc}\nRun it with the Python where OpenCV and MediaPipe are installed:\n"
+                         + ("    py -3.12 tracking.py" if os.name == "nt" else "    python3 tracking.py"))
     raise
 
 # ----------------------------------------------------------------- settings
@@ -46,13 +48,45 @@ WRIST, THUMB_TIP, INDEX_TIP, MIDDLE_BASE = 0, 4, 8, 9
 WHITE, GRAY, BLACK = (255, 255, 255), (130, 130, 130), (0, 0, 0)
 RED, GREEN = (0, 0, 255), (0, 255, 0)
 
-# ----------------------------------------------------------------- screen (Windows)
-user32 = ctypes.windll.user32
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)   # real pixels, not the 125 % scaled ones
-except Exception:
-    user32.SetProcessDPIAware()
-SCREEN_W, SCREEN_H = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+# ----------------------------------------------------------------- screen (Windows: Win32, Linux: X11)
+IS_WINDOWS = os.name == "nt"
+WAYLAND = not IS_WINDOWS and (os.environ.get("XDG_SESSION_TYPE") == "wayland" or "WAYLAND_DISPLAY" in os.environ)
+user32 = x11 = x_display = None
+if IS_WINDOWS:
+    user32 = ctypes.windll.user32
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # real pixels, not the 125 % scaled ones
+    except Exception:
+        user32.SetProcessDPIAware()
+    SCREEN_W, SCREEN_H = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+else:
+    try:
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+        x11.XDefaultScreen.argtypes = x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XDisplayWidth.argtypes = x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDefaultRootWindow.argtypes, x11.XDefaultRootWindow.restype = [ctypes.c_void_p], ctypes.c_ulong
+        x11.XWarpPointer.argtypes = ([ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong] + [ctypes.c_int] * 2
+                                     + [ctypes.c_uint] * 2 + [ctypes.c_int] * 2)
+        x_display = x11.XOpenDisplay(None)
+    except (OSError, AttributeError):
+        x11 = None
+    if x_display:                                    # X11, or XWayland under Wayland: the whole screen
+        _screen = x11.XDefaultScreen(x_display)
+        SCREEN_W, SCREEN_H = x11.XDisplayWidth(x_display, _screen), x11.XDisplayHeight(x_display, _screen)
+    else:
+        SCREEN_W, SCREEN_H = 1920, 1080
+
+
+def move_mouse(x, y):
+    """Puts the mouse pointer there. Returns False where a program may not move it (Wayland, no X11)."""
+    if IS_WINDOWS:
+        return bool(user32.SetCursorPos(x, y))
+    if not x_display or WAYLAND:
+        return False
+    x11.XWarpPointer(x_display, 0, x11.XDefaultRootWindow(x_display), 0, 0, 0, 0, x, y)
+    x11.XFlush(x_display)
+    return True
 
 
 class OneEuro:
@@ -106,8 +140,8 @@ class FingerTracker:
         if not os.path.exists(MODEL_PATH):
             raise RuntimeError(f"model not found: {MODEL_PATH}")
 
-        # 1. webcam
-        self.cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        # 1. webcam (DirectShow on Windows, Video4Linux on Linux)
+        self.cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW if IS_WINDOWS else cv2.CAP_V4L2)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
         if not self.cap.isOpened():
@@ -239,7 +273,7 @@ def main():
                 x0, y0, x1, y1 = ZONE
                 cv2.rectangle(frame, (int(x0 * w), int(y0 * h)), (int(x1 * w), int(y1 * h)), WHITE, 1)
                 if tracker.visible:
-                    user32.SetCursorPos(*tracker.screen_point())
+                    move_mouse(*tracker.screen_point())
 
             # 8. status line
             label(frame, f"{tracker.fps:3.0f} fps  |  mouse {'ON' if follow_mouse else 'OFF'} (m)  |  q quit",
@@ -251,7 +285,12 @@ def main():
                 break
             if key == ord("m"):
                 follow_mouse = not follow_mouse
-                print(f"[TRACK] mouse control {'ON' if follow_mouse else 'OFF'}")
+                if follow_mouse and not move_mouse(*tracker.screen_point()):
+                    follow_mouse = False
+                    print("[TRACK] this session does not let programs move the mouse (Wayland): "
+                          'log in with "Ubuntu on Xorg" for that')
+                else:
+                    print(f"[TRACK] mouse control {'ON' if follow_mouse else 'OFF'}")
             if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:

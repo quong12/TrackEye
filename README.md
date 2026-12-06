@@ -20,6 +20,22 @@ py -3.12 trackEye.py
 
 The webcam needs `hand_landmarker.task` (the MediaPipe hand model) next to the scripts.
 
+## Run on Ubuntu (Linux)
+
+```
+sudo apt install python3-venv
+python3 -m venv ~/trackeye-venv
+source ~/trackeye-venv/bin/activate
+pip install numpy pygame opencv-python mediapipe
+python3 trackEye.py
+```
+
+- Ubuntu refuses `pip install` outside a virtual environment, hence the venv. In each new terminal, run `source ~/trackeye-venv/bin/activate` again before `python3 trackEye.py`.
+- On a Wayland session (Ubuntu's default), programs may not see the mouse outside their own windows: the eye follows the mouse only while it is over the TrackEye window. Your finger, through the webcam, works everywhere. To follow the mouse anywhere, log in with *Ubuntu on Xorg* if your Ubuntu still offers it (click your name on the login screen, then the gear at the bottom right).
+- Segoe UI is a Windows font: Ubuntu Sans, Ubuntu or DejaVu Sans is used instead.
+- If pip finds no `mediapipe` for your Python version, `python3 trackEye.py --mouse` still runs with the mouse.
+- In `tracking.py`, `m` (your finger drives the mouse) only works on Xorg: Wayland does not let programs move the mouse.
+
 ## Finger tracker alone
 
 ```
