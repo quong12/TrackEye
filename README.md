@@ -36,6 +36,21 @@ python3 trackEye.py
 - If pip finds no `mediapipe` for your Python version, `python3 trackEye.py --mouse` still runs with the mouse.
 - In `tracking.py`, `m` (your finger drives the mouse) only works on Xorg: Wayland does not let programs move the mouse.
 
+## Itachi
+
+```
+py -3.12 itachi.py
+```
+
+TrackEye's eye in the dark and in red, in a window half TrackEye's size: a face that is only a faint dark texture, a white eye with thin red veins, a red iris with a black rim. It follows your finger or the mouse like TrackEye, with the same info column.
+
+- At launch the eye is shut. From the 6th second a red glow seeps between the lids, pulsing faster and faster; at 10 seconds it opens: a crack, a hesitation, then wide, and the red spreads through the iris from the centre out.
+- The iris carries the three-blade pattern in black: a black centre with a red dot, and three blades that leave it wide, sweep round and thin to a point running into the black rim. It turns slowly, and the centre widens in the dark like a pupil.
+- Keep your finger or the cursor on the centre: the strain builds (`Strain` in the column), the pattern turns faster, the veins fill, blood wells up along the lower lid and its heart starts to race. After 4 seconds it weeps blood: tears run down the face in surges, beads slide down them, the trails split, a blink squeezes more out, and each heartbeat jolts the picture.
+- Look away and it stops a few seconds later; the trails dry, thin to dots and fade.
+
+Click or pinch to blink (held = shut), `C` turns the webcam off (the eye follows the mouse) and on again, `py -3.12 itachi.py --mouse` starts with it off, Esc quits. `WINDOW_SCALE` (window size, 1 = TrackEye's), `GLYPH_SCALE`, `SEALED_S`, `DWELL_S`, `RELAX_S`, `MAX_TEARS`, `DRY_S`, `DARKNESS`, the `BLADE_*` shape of the pattern and the other settings at the top of `itachi.py` tune it. Needs `trackEye.py` next to it (and, for the finger, the same files as TrackEye).
+
 ## Finger tracker alone
 
 ```
